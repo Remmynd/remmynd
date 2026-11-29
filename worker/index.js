@@ -17,6 +17,7 @@ import { handleHost, hostPageResponse, launchStateResponse } from "./hosts.js";
 import { handleFollow, followLive, sendFollowMails, saverAlerts } from "./follows.js";
 import { handleChat, cleanChats } from "./chat.js";
 import { handleCrew, cleanCrews } from "./crews.js";
+import { cleanReel } from "./crewreel.js";
 import { handleApple } from "./apns.js";
 import { handleChallenge, challengePage, cleanChallenges } from "./challenges.js";
 import { handleDrop, handleDare, dropPage, darePage, runDrops } from "./drops.js";
@@ -137,6 +138,7 @@ export default {
     ctx.waitUntil(followLive(env).then(() => saverAlerts(env)).then(() => sendFollowMails(env)).catch(() => {}));
     ctx.waitUntil(cleanChats(env).catch(() => {}));
     ctx.waitUntil(cleanCrews(env).catch(() => {}));
+    ctx.waitUntil(cleanReel(env).catch(() => {}));
     ctx.waitUntil(cleanChallenges(env).catch(() => {}));
     ctx.waitUntil(runDrops(env).catch(() => {}));
     // Once an hour: forget counts 30 days after their reminder ended.

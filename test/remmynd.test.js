@@ -5668,3 +5668,52 @@ test("chat reports: anyone in the room can report someone in it, with the words 
   assert.equal(store.t.reports[0].reason, "Harassment");
   assert.ok(C.CHAT_SCHEMA.some(s => s.includes("chat_reports")));
 });
+
+test("crew reel: members add scrambled proof clips, only members list or fetch them, own clips come down, gone after 7 days", async () => {
+  const K = await import("../worker/crews.js"), R = await import("../worker/crewreel.js");
+  const accounts = memoryStore(), store = memoryCrews(), base = "https://remmynd.space";
+  let now = Date.parse("2026-11-29T12:00:00Z");
+  const sam = proAccount(accounts, "user-sam-0001", "sam@example.com", now), lee = proAccount(accounts, "user-lee-0001", "lee@example.com", now), kim = proAccount(accounts, "user-kim-0001", "kim@example.com", now);
+  const t = { clips: [] }, files = new Map();
+  const reel = { ready: async () => {}, list: async c => t.clips.filter(x => x.crew === c).sort((a, b) => a.at - b.at), clip: async (c, id) => t.clips.find(x => x.crew === c && x.id === id) || null,
+    add: async c => { t.clips.push({ ...c }); }, remove: async id => { t.clips = t.clips.filter(x => x.id !== id); },
+    countSince: async (u, s) => t.clips.filter(x => x.user_id === u && x.at > s).length,
+    old: async before => t.clips.filter(x => x.at < before || !store.t.crews.has(x.crew)), ofUser: async u => t.clips.filter(x => x.user_id === u) };
+  const bucket = { put: async (k, v) => { files.set(k, v); }, get: async k => (files.has(k) ? { body: files.get(k) } : null), delete: async k => { files.delete(k); } };
+  const id = "AbCdEfGhIjKlMnOpQrStUv";
+  const deps = () => ({ store, accounts, now, reel, files: bucket });
+  const call = async (path, body, cookie, { raw, method = "POST" } = {}) => {
+    const req = new Request(base + path, { method, headers: { "content-type": raw ? "application/octet-stream" : "application/json", origin: base, cookie }, body: method === "GET" ? undefined : raw || JSON.stringify(body || {}) });
+    const res = await K.handleCrew(req, {}, new URL(req.url), deps());
+    return { status: res.status, res };
+  };
+  await call("/api/crew/" + id + "/join", { name: "Sam", ends: now + 3600e3 }, sam);
+  await call("/api/crew/" + id + "/join", { name: "Lee", ends: now + 3600e3 }, lee);
+  const clip = new Uint8Array(4000).map((_, i) => i % 251);
+
+  assert.equal((await call("/api/crew/" + id + "/reel/add", null, kim, { raw: clip })).status, 403, "not in the crew");
+  assert.equal((await call("/api/crew/" + id + "/reel/add", null, sam, { raw: new Uint8Array(10) })).status, 400, "too small to be a scrambled clip");
+  let r = await call("/api/crew/" + id + "/reel/add", null, sam, { raw: clip });
+  assert.equal(r.status, 200);
+  const cid = (await r.res.json()).clip.id;
+  assert.equal(files.size, 1);
+
+  r = await call("/api/crew/" + id + "/reel", {}, lee);
+  assert.deepEqual((await r.res.json()).clips, [{ id: cid, by: store.t.members.find(m => m.user_id === "user-sam-0001").mid, name: "Sam", at: now }]);
+  assert.equal((await call("/api/crew/" + id + "/reel", {}, kim)).status, 403);
+  r = await call("/api/crew/" + id + "/reel/" + cid, null, lee, { method: "GET" });
+  assert.equal(r.status, 200);
+  assert.equal(r.res.headers.get("cache-control"), "no-store");
+  assert.deepEqual(new Uint8Array(await r.res.arrayBuffer()), clip);
+  assert.equal((await call("/api/crew/" + id + "/reel/" + cid, null, kim, { method: "GET" })).status, 403);
+
+  assert.equal((await call("/api/crew/" + id + "/reel/" + cid + "/delete", {}, lee)).status, 403, "only your own");
+  for (let i = 0; i < R.REEL.perDay - 1; i++) await call("/api/crew/" + id + "/reel/add", null, sam, { raw: clip });
+  assert.equal((await call("/api/crew/" + id + "/reel/add", null, sam, { raw: clip })).status, 429, "a few a day");
+  assert.deepEqual(await (await call("/api/crew/" + id + "/reel/" + cid + "/delete", {}, sam)).res.json(), { deleted: true });
+
+  now += 8 * 864e5;
+  assert.equal(await R.cleanReel({}, now, { reel, files: bucket }), R.REEL.perDay - 1);
+  assert.equal(files.size, 0);
+  assert.ok(R.REEL_SCHEMA.some(s => s.includes("crew_reel")));
+});

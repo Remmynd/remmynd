@@ -16,6 +16,7 @@
 import { signedIn, d1Store } from "./account.js";
 import { tally } from "./numbers.js";
 import { tellAccounts } from "./apns.js";
+import { handleReel } from "./crewreel.js";
 
 const DAY = 864e5;
 export const CREW_LIMITS = { members: 30, name: 30, life: 400 * DAY, after: DAY, kudosGap: 10e3 };
@@ -91,14 +92,22 @@ const view = (m, me) => ({ id: m.mid, name: m.name, status: m.status, at: m.at, 
 
 export async function handleCrew(request, env, url, deps = {}) {
   if (!env.DB && !deps.store) return json({ error: "Crews aren't set up on this server." }, 503);
-  if (request.method !== "POST") return json({ error: "Use POST." }, 405);
-  if (request.headers.get("origin") !== url.origin) return json({ error: "Cross-site requests aren't allowed." }, 403);
+  const parts = url.pathname.replace(/\/+$/, "").split("/").slice(3);
+  const reel = parts[1] === "reel";
+  if (request.method !== "POST" && !(reel && request.method === "GET")) return json({ error: "Use POST." }, 405);
+  if (request.method === "POST" && request.headers.get("origin") !== url.origin) return json({ error: "Cross-site requests aren't allowed." }, 403);
   const store = deps.store || crewStore(env.DB), now = deps.now || Date.now();
   await store.ready();
   const s = await signedIn(request, deps.accounts || d1Store(env.DB), now);
   if (!s) return json({ error: "Sign in to join a crew.", need: "signin" }, 401);
   const user = s.user.id;
-  const parts = url.pathname.replace(/\/+$/, "").split("/").slice(3);
+  // The crew reel (worker/crewreel.js): scrambled proof clips, for members only.
+  if (reel && ID.test(parts[0])) {
+    const crew = await store.crew(parts[0]);
+    if (!crew || crew.ends < now - CREW_LIMITS.after) return json({ error: "Not found." }, 404);
+    const me = await store.member(parts[0], user);
+    return handleReel(request, env, url, { crew, me, parts, now, deps: { ...deps, members: await store.members(parts[0]) } });
+  }
   const body = await readBody(request);
 
   if (parts.length === 1 && parts[0] === "mine") {
