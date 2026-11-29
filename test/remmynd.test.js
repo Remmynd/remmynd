@@ -5211,9 +5211,12 @@ test("Apple push: a signed provider token, device tokens per account, crew check
 
 /* Challenges in memory, the same shape as worker/challenges.js's D1 store. */
 function memoryChallenges() {
-  const t = { ch: new Map(), people: [], days: [] };
+  const t = { ch: new Map(), people: [], days: [], hosted: new Map() };
   return { t,
     ready: async () => {},
+    hostPost: async (code, u, now) => { t.hosted.set(code, { code, user_id: u, created: now }); },
+    hostChallenges: async (u, now) => [...t.hosted.values()].filter(h => h.user_id === u).map(h => t.ch.get(h.code)).filter(c => c && c.ends > now),
+    hostPosted: async code => t.hosted.has(code),
     get: async code => t.ch.get(code) || null,
     make: async c => { t.ch.set(c.code, { ...c }); },
     madeBy: async (u, now) => [...t.ch.values()].filter(c => c.user_id === u && c.ends > now).length,
@@ -5716,4 +5719,41 @@ test("crew reel: members add scrambled proof clips, only members list or fetch t
   assert.equal(await R.cleanReel({}, now, { reel, files: bucket }), R.REEL.perDay - 1);
   assert.equal(files.size, 0);
   assert.ok(R.REEL_SCHEMA.some(s => s.includes("crew_reel")));
+});
+
+test("hosts' challenges: a Pro host posts a challenge for followers, followers in the app hear, it shows on the host page", async () => {
+  const X = await import("../worker/challenges.js"), H = await import("../worker/hosts.js");
+  const accounts = memoryStore(), store = memoryChallenges(), base = "https://remmynd.space";
+  const now = Date.parse("2026-11-29T10:00:00Z");
+  const maya = proAccount(accounts, "user-maya-0001", "maya@example.com", now);
+  accounts.t.hosts.set("user-maya-0001", { user_id: "user-maya-0001", handle: "maya", name: "Maya", bio: "", link: "" });
+  accounts.t.follows = new Map([["a", { host_id: "user-maya-0001", who: "u:f1", user_id: "user-fan-0001" }], ["b", { host_id: "user-maya-0001", who: "e:x", endpoint: "https://push.example/x" }]]);
+  const told = [];
+  const call = async (body, cookie, planPro = true) => {
+    const req = new Request(base + "/api/challenge/new", { method: "POST", headers: { "content-type": "application/json", origin: base, cookie }, body: JSON.stringify(body) });
+    const res = await X.handleChallenge(req, {}, new URL(req.url), { store, accounts, now, planOf: async () => ({ pro: planPro }), tell: async (env, users, alert, data) => { told.push({ users, alert, data }); return users.length; } });
+    return { status: res.status, body: await res.json() };
+  };
+  const base7 = { title: "7am club", days: 7, deadline: "07:00", tz: "UTC", name: "Maya" };
+  assert.equal((await call({ ...base7, host: true }, maya, false)).status, 402, "Pro only");
+  const r = await call({ ...base7, host: true }, maya);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.hosted, true);
+  assert.equal(r.body.told, 1, "only followers with an account (the app) are pushed");
+  assert.deepEqual(told[0].users, ["user-fan-0001"]);
+  assert.match(told[0].alert.body, /New challenge: 7am club, 7 days/);
+  assert.equal(told[0].data.kind, "challenge");
+  // A plain challenge isn't posted anywhere.
+  const plain = await call(base7, maya);
+  assert.equal(plain.body.hosted, undefined);
+  assert.equal(store.t.hosted.size, 1);
+  // The host page lists it.
+  const page = await H.hostPageResponse(new Request(base + "/@maya"), { ASSETS: { fetch: async () => new Response('<html><head><title>x</title><meta name="description" content=""><meta property="og:title" content=""><meta property="og:description" content=""><meta property="og:url" content=""><link rel="canonical" href=""></head><body><main><section class="sec at-wrap" id="at"></section></main></body></html>') } }, new URL(base + "/@maya"), { store: accounts, now, challenges: store });
+  const html = await page.text();
+  assert.match(html, /Challenges<\/h2>/);
+  assert.match(html, new RegExp('href="/x/' + r.body.code + '"'));
+  assert.ok(!html.includes(plain.body.code), "only the posted one");
+  // Someone without a launch page can't post.
+  const lee = proAccount(accounts, "user-lee-0002", "lee2@example.com", now);
+  assert.equal((await call({ ...base7, host: true }, lee)).status, 409);
 });
