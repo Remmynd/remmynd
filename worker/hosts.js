@@ -338,7 +338,7 @@ export function launchHTML(host, l, v, now, { n = 0, big = true, followers = nul
     '</article>';
 }
 
-function hostHTML(host, launches, origin, now, followers = 0) {
+function hostHTML(host, launches, origin, now, followers = 0, challenges = []) {
   const views = launches.map(l => ({ l, v: launchView(host, l, origin) }));
   const upcoming = views.filter(x => phaseOf(x.l, now) !== "ended"), past = views.filter(x => phaseOf(x.l, now) === "ended").reverse();
   const head = '<header class="at-host"><h1>' + esc(host.name || "@" + host.handle) + '</h1><p class="at-handle">@' + esc(host.handle) + '</p>' +
@@ -348,7 +348,10 @@ function hostHTML(host, launches, origin, now, followers = 0) {
   const row = x => '<li><a href="' + esc(x.v.url) + '"><b>' + esc(x.l.title) + '</b><time datetime="' + new Date(x.l.start).toISOString() + '">' + esc(whenText(x.l.start, x.l.tz, now)) + '</time></a></li>';
   const later = upcoming.length > 1 ? '<section aria-labelledby="at-later"><h2 class="label" id="at-later">Coming up</h2><ul class="at-list">' + upcoming.slice(1).map(row).join("") + '</ul></section>' : "";
   const before = past.length ? '<section aria-labelledby="at-past"><h2 class="label" id="at-past">Past launches</h2><ul class="at-list">' + past.slice(0, 20).map(row).join("") + '</ul></section>' : "";
-  return head + (next || later || before ? next + later + before : '<p class="at-empty">No launches yet. Check back soon.</p>');
+  // Challenges the host posted for followers (Pro): each links to its own page, where people join in the app.
+  const ch = challenges.length ? '<section aria-labelledby="at-ch"><h2 class="label" id="at-ch">Challenges</h2><ul class="at-list">' + challenges.map(c =>
+    '<li><a href="/x/' + esc(c.code) + '"><b>' + esc(c.title) + '</b><time>' + esc(c.days + " days, check in by " + c.deadline) + '</time></a></li>').join("") + '</ul></section>' : "";
+  return head + ch + (next || later || before ? next + later + before : (ch ? "" : '<p class="at-empty">No launches yet. Check back soon.</p>'));
 }
 
 const NOT_FOUND = '<div class="at-missing"><h1>Not here</h1><p>There’s no page at this address. The handle may have changed, or the launch was taken down.</p><p><a class="btn ink" href="/launch">Make a launch countdown</a></p></div>';
@@ -427,7 +430,7 @@ export async function hostPageResponse(request, env, url, deps = {}) {
     const next = launches.find(l => phaseOf(l, now) !== "ended");
     return page(env, url, { title: who + " · remmynd", canonical: url.origin + "/@" + host.handle, image: ogImageURL(url.origin, "/@" + host.handle, now),
       description: host.bio || (next ? "Next: " + next.title + ", " + whenText(next.start, next.tz, now) + ". Tap Remind me so you don't miss it." : "Launches by " + who + " on remmynd."),
-      html: dress(hostHTML(host, launches, url.origin, now, store.followCount ? await store.followCount(host.user_id) : 0)) });
+      html: dress(hostHTML(host, launches, url.origin, now, store.followCount ? await store.followCount(host.user_id) : 0, await hostedChallenges(env, host.user_id, now, deps))) });
   }
   const l = launches.find(x => x.slug === slug);
   if (!l) {
@@ -443,4 +446,15 @@ export async function hostPageResponse(request, env, url, deps = {}) {
   return page(env, url, { title: l.title + " by " + who, canonical: v.url, image: ogImageURL(url.origin, "/@" + host.handle + "/" + l.slug, now),
     description: (ph === "live" ? "Live now. " : ph === "ended" ? "This launch has happened. " : "") + whenText(l.start, l.tz, now) + "." + (ph === "before" ? " Tap Remind me so you don't miss it." : ""),
     html: dress(launchHTML(host, l, v, now, { n, followers: store.followCount ? await store.followCount(host.user_id) : 0 })) });
+}
+
+/** The challenges a host posted for followers, still running. */
+async function hostedChallenges(env, user, now, deps = {}) {
+  try {
+    const { challengeStore } = await import("./challenges.js");
+    const cs = deps.challenges || (env.DB ? challengeStore(env.DB) : null);
+    if (!cs) return [];
+    await cs.ready();
+    return await cs.hostChallenges(user, now);
+  } catch { return []; }
 }

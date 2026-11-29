@@ -16,7 +16,8 @@
 
 import { ogImageURL, ogImageTags } from "./ogimage.js";
 import { signedIn, d1Store } from "./account.js";
-import { planFor, proNeeded, FREE } from "./pro.js";
+import { planFor, planOf, proNeeded, FREE } from "./pro.js";
+import { tellAccounts } from "./apns.js";
 import { tally } from "./numbers.js";
 import { escapeHTML as esc } from "./preview.js";
 
@@ -26,6 +27,8 @@ export const LENGTHS = [7, 14, 21, 30];
 const CODE = /^[a-z0-9]{8}$/, HHMM = /^([01]\d|2[0-3]):[0-5]\d$/, DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 export const CHALLENGE_SCHEMA = [
+  // A challenge a Pro host posted on their page (remmynd.space/@handle), for their followers to join.
+  "CREATE TABLE IF NOT EXISTS host_challenges (code TEXT PRIMARY KEY, user_id TEXT NOT NULL, created INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS challenge_runs (code TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, days INTEGER NOT NULL, deadline TEXT NOT NULL, tz TEXT NOT NULL, start TEXT NOT NULL, ends INTEGER NOT NULL, created INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS challenge_people (code TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT NOT NULL, joined INTEGER NOT NULL, PRIMARY KEY (code, user_id))",
   "CREATE INDEX IF NOT EXISTS challenge_people_user ON challenge_people (user_id)",
@@ -40,6 +43,9 @@ export function challengeStore(db) {
   return {
     ready: () => (ready ||= db.batch(CHALLENGE_SCHEMA.map(s => db.prepare(s))).catch(e => { ready = null; throw e; })),
     get: code => one("SELECT * FROM challenge_runs WHERE code = ?", code),
+    hostPost: (code, user, now) => st("INSERT OR IGNORE INTO host_challenges (code, user_id, created) VALUES (?, ?, ?)", code, user, now).run(),
+    hostChallenges: async (user, now) => (await db.prepare("SELECT r.* FROM host_challenges h JOIN challenge_runs r ON r.code = h.code WHERE h.user_id = ? AND r.ends > ? ORDER BY r.start LIMIT 10").bind(user, now).all()).results || [],
+    hostPosted: async code => !!(await db.prepare("SELECT code FROM host_challenges WHERE code = ?").bind(code).first()),
     make: c => st("INSERT INTO challenge_runs (code, user_id, title, days, deadline, tz, start, ends, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", c.code, c.user_id, c.title, c.days, c.deadline, c.tz, c.start, c.ends, c.created).run(),
     madeBy: async (user, now) => ((await one("SELECT COUNT(*) AS n FROM challenge_runs WHERE user_id = ? AND ends > ?", user, now)) || {}).n || 0,
     people: code => all("SELECT * FROM challenge_people WHERE code = ? ORDER BY joined", code),
@@ -51,10 +57,10 @@ export function challengeStore(db) {
     mine: user => all("SELECT c.* FROM challenge_runs c JOIN challenge_people p ON p.code = c.code WHERE p.user_id = ? ORDER BY c.ends", user),
     clean: async now => {
       const old = await all("SELECT code FROM challenge_runs WHERE ends < ? LIMIT 100", now - CHALLENGE_LIMITS.keepDays * DAY);
-      if (old.length) await db.batch(old.flatMap(r => ["challenge_days", "challenge_people"].map(t => st("DELETE FROM " + t + " WHERE code = ?", r.code)).concat(st("DELETE FROM challenge_runs WHERE code = ?", r.code))));
+      if (old.length) await db.batch(old.flatMap(r => ["challenge_days", "challenge_people", "host_challenges"].map(t => st("DELETE FROM " + t + " WHERE code = ?", r.code)).concat(st("DELETE FROM challenge_runs WHERE code = ?", r.code))));
       return old.length;
     },
-    deleteUser: user => db.batch([st("DELETE FROM challenge_days WHERE user_id = ?", user), st("DELETE FROM challenge_people WHERE user_id = ?", user)]),
+    deleteUser: user => db.batch([st("DELETE FROM challenge_days WHERE user_id = ?", user), st("DELETE FROM challenge_people WHERE user_id = ?", user), st("DELETE FROM host_challenges WHERE user_id = ?", user)]),
   };
 }
 
@@ -160,10 +166,26 @@ export async function handleChallenge(request, env, url, deps = {}) {
     const c = { code: code(), user_id: user, title, days, deadline: body.deadline, tz, start, created: now };
     c.ends = deadlineAt(c, days - 1);
     if (gap === 0 && !today(c, now).open) return json({ error: "Today's check-in time has passed. Start it tomorrow." }, 400);
+    // On the host's page, for their followers: Pro hosts only.
+    let host = null;
+    if (body.host === true) {
+      host = accounts.hostOf ? await accounts.hostOf(user) : null;
+      if (!host) return json({ error: "Make your launch page first, so followers have somewhere to find it." }, 409);
+      if (!(await (deps.planOf || planOf)(env, accounts, user, now)).pro) return json({ error: "Posting a challenge for your followers is part of remmynd Pro.", need: "pro" }, 402);
+    }
     await store.make(c);
     await store.join({ code: c.code, user_id: user, name: line(body.name, CHALLENGE_LIMITS.name) || "Host", joined: now });
     await tally(env, "challenge.started", 1, now);
-    return json(await view(store, c, user, now));
+    let told = 0;
+    if (host) {
+      await store.hostPost(c.code, user, now);
+      // Followers with the app hear about it (never more than this; followers on the web see it on the page).
+      const followers = accounts.followersOf ? (await accounts.followersOf(user)).map(f => f.user_id).filter(Boolean) : [];
+      const who = host.name || "@" + host.handle;
+      if (followers.length) told = await (deps.tell || tellAccounts)(env, [...new Set(followers)].slice(0, 100), { title: who, body: "New challenge: " + title + ", " + days + " days. Join before it starts." }, { kind: "challenge", challenge: c.code });
+      await tally(env, "challenge.hosted", 1, now);
+    }
+    return json({ ...(await view(store, c, user, now)), ...(host ? { hosted: true, told } : {}) });
   }
   if (parts.length === 1 && parts[0] === "mine") {
     const list = await store.mine(user);
