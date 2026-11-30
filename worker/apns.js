@@ -5,6 +5,7 @@
 //   POST /api/push/apple { token, env }   this phone's device token ("sandbox" for test builds, else production)
 //   POST /api/push/apple/off { token }    forget it (signing out)
 //   POST /api/push/apple/test {}          one "Push works" to your own phones, at most once a minute
+//   POST /api/push/apple/start { token, env }   this phone's token for starting a live countdown by push (iOS 17.2+)
 //
 // Secrets: APNS_KEY (the .p8 file's contents), APNS_KEY_ID, APNS_TEAM. Without them nothing is sent.
 
@@ -15,6 +16,9 @@ const TOKEN = /^[a-f0-9]{64,200}$/i;
 export const APNS_SCHEMA = [
   "CREATE TABLE IF NOT EXISTS apns_devices (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, env TEXT NOT NULL, created INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS apns_devices_user ON apns_devices (user_id)",
+  // Push-to-start tokens for the live countdown: one per phone, with the account it's signed in to.
+  "CREATE TABLE IF NOT EXISTS apns_start (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, env TEXT NOT NULL, created INTEGER NOT NULL)",
+  "CREATE INDEX IF NOT EXISTS apns_start_user ON apns_start (user_id)",
 ];
 
 let ready = null;
@@ -26,7 +30,10 @@ export function apnsStore(db) {
     put: d => st("INSERT INTO apns_devices (token, user_id, env, created) VALUES (?, ?, ?, ?) ON CONFLICT (token) DO UPDATE SET user_id = excluded.user_id, env = excluded.env", d.token, d.user_id, d.env, d.created).run(),
     drop: token => st("DELETE FROM apns_devices WHERE token = ?", token).run(),
     of: users => users.length ? all("SELECT token, user_id, env FROM apns_devices WHERE user_id IN (" + users.map(() => "?").join(",") + ")", ...users) : [],
-    deleteUser: user => st("DELETE FROM apns_devices WHERE user_id = ?", user).run(),
+    deleteUser: user => db.batch([st("DELETE FROM apns_devices WHERE user_id = ?", user), st("DELETE FROM apns_start WHERE user_id = ?", user)]),
+    putStart: d => st("INSERT INTO apns_start (token, user_id, env, created) VALUES (?, ?, ?, ?) ON CONFLICT (token) DO UPDATE SET user_id = excluded.user_id, env = excluded.env", d.token, d.user_id, d.env, d.created).run(),
+    dropStart: token => st("DELETE FROM apns_start WHERE token = ?", token).run(),
+    startOf: users => users.length ? all("SELECT token, user_id, env FROM apns_start WHERE user_id IN (" + users.map(() => "?").join(",") + ")", ...users) : [],
   };
 }
 
@@ -81,6 +88,35 @@ export async function tellAccounts(env, users, alert, data = {}, deps = {}, repo
   return sent;
 }
 
+/** Apple stores Dates in an activity's state as seconds since 1 January 2001 (Swift's default for Codable dates). */
+export const appleDate = ms => ms / 1000 - 978307200;
+
+/**
+ * Start the live countdown on these accounts' phones, by push (iOS 17.2+ push-to-start), even with the app closed.
+ * `countdown` is { rkey, title, start, end } (ms). Answers how many phones Apple took it for.
+ */
+export async function startCountdown(env, users, countdown, alert, deps = {}) {
+  if (!configured(env) || !users.length || (!env.DB && !deps.store)) return 0;
+  const store = deps.store || apnsStore(env.DB);
+  await store.ready();
+  const now = deps.now || Date.now();
+  const payload = { aps: {
+    timestamp: Math.floor(now / 1000), event: "start",
+    "content-state": { start: appleDate(countdown.start), end: appleDate(countdown.end), place: "", streak: 0 },
+    "attributes-type": "LiveCountdownAttributes",
+    attributes: { rkey: String(countdown.rkey).slice(0, 80), title: String(countdown.title).slice(0, 120) },
+    "stale-date": Math.floor(countdown.end / 1000),
+    alert: { title: String(alert?.title || countdown.title).slice(0, 120), body: String(alert?.body || "Starting soon.").slice(0, 200) }
+  } };
+  let sent = 0;
+  for (const d of await store.startOf(users)) {
+    const status = await sendApple(env, d, payload, { type: "liveactivity", topic: TOPIC + ".push-type.liveactivity", priority: 10 }, deps);
+    if (status === 200) sent++;
+    if (status === 410 || status === 400) await store.dropStart(d.token);
+  }
+  return sent;
+}
+
 const lastTest = new Map();
 
 export async function handleApple(request, env, url, deps = {}) {
@@ -106,6 +142,10 @@ export async function handleApple(request, env, url, deps = {}) {
   const store = deps.store || apnsStore(env.DB);
   await store.ready();
   if (url.pathname.replace(/\/+$/, "").endsWith("/off")) { await store.drop(token); return json({ ok: true }); }
+  if (url.pathname.replace(/\/+$/, "").endsWith("/start")) {
+    await store.putStart({ token: token.toLowerCase(), user_id: s.user.id, env: body.env === "sandbox" ? "sandbox" : "production", created: now });
+    return json({ ok: true, sending: configured(env) });
+  }
   await store.put({ token: token.toLowerCase(), user_id: s.user.id, env: body.env === "sandbox" ? "sandbox" : "production", created: now });
   return json({ ok: true, sending: configured(env) });
 }

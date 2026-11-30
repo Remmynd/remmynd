@@ -5757,3 +5757,42 @@ test("hosts' challenges: a Pro host posts a challenge for followers, followers i
   const lee = proAccount(accounts, "user-lee-0002", "lee2@example.com", now);
   assert.equal((await call({ ...base7, host: true }, lee)).status, 409);
 });
+
+test("push-started live countdown: phones register a start token, the server starts the countdown by push, dead tokens go", async () => {
+  const A = await import("../worker/apns.js"), I = await import("../worker/internal.js");
+  const { generateKeyPairSync } = await import("node:crypto");
+  const pem = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" });
+  const env = { APNS_KEY: pem, APNS_KEY_ID: "ABC123DEFG", APNS_TEAM: "TT8BA4JZW6" };
+  const now = Date.parse("2026-11-30T10:00:00Z");
+  const starts = new Map(), store = { ready: async () => {}, put: async () => {}, drop: async () => {}, of: async () => [],
+    putStart: async d => starts.set(d.token, d), dropStart: async t => starts.delete(t), startOf: async users => [...starts.values()].filter(d => users.includes(d.user_id)) };
+  const sent = [];
+  const fetch = async (url, init) => { sent.push({ url, init }); return { status: url.includes("dead") ? 410 : 200 }; };
+  const accounts = memoryStore(), base = "https://remmynd.space";
+  const sam = proAccount(accounts, "user-sam-0001", "sam@example.com", now);
+  const reg = async (cookie, body) => {
+    const req = new Request(base + "/api/push/apple/start", { method: "POST", headers: { "content-type": "application/json", origin: base, cookie }, body: JSON.stringify(body) });
+    const res = await A.handleApple(req, env, new URL(req.url), { store, accounts, now }); return { status: res.status, body: await res.json() };
+  };
+  assert.equal((await reg("", { token: "a".repeat(64) })).status, 401);
+  assert.deepEqual((await reg(sam, { token: "A".repeat(64), env: "sandbox" })).body, { ok: true, sending: true });
+  await reg(sam, { token: "dead" + "b".repeat(60) });
+  assert.equal(starts.get("a".repeat(64)).env, "sandbox");
+
+  const start = now + 55 * 60e3, end = start + 30 * 60e3;
+  const n = await I.countdown(env, ["user-sam-0001", "not ok!"], { id: "remindab234", title: "Call Mum", start, end }, { title: "Family", body: "Call Mum in 55 min" },
+    { start: (e, u, c, a) => A.startCountdown(e, u, c, a, { store, fetch, now }) });
+  assert.equal(n, 1, "one phone took it; the dead token is dropped");
+  assert.equal(starts.size, 1);
+  const first = sent.find(x => x.url.includes("a".repeat(64)));
+  assert.ok(first.url.startsWith("https://api.sandbox.push.apple.com/3/device/"));
+  assert.equal(first.init.headers["apns-push-type"], "liveactivity");
+  assert.equal(first.init.headers["apns-topic"], "space.remmynd.app.push-type.liveactivity");
+  const aps = JSON.parse(first.init.body).aps;
+  assert.equal(aps.event, "start");
+  assert.equal(aps["attributes-type"], "LiveCountdownAttributes");
+  assert.deepEqual(aps.attributes, { rkey: "g:remindab234", title: "Call Mum" });
+  assert.equal(aps["content-state"].start, start / 1000 - 978307200, "Apple's dates count from 2001");
+  assert.equal(aps.alert.body, "Call Mum in 55 min");
+  assert.equal(await I.countdown(env, ["user-sam-0001"], { id: "x", title: "Bad", start: 5, end: 1 }, null, { start: async () => 99 }), 0, "nonsense times are refused");
+});
