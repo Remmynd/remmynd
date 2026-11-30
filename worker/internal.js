@@ -5,11 +5,12 @@
 //   whoIs(cookie)               the signed-in account's id for a session cookie, or null
 //   plan(userId)                { pro, offer }: whether the account has Pro, and whether Pro is on offer to it
 //   tell(userIds, alert, data)  an Apple push to those accounts' iPhones; returns how many were sent
+//   countdown(userIds, c, alert) start the live countdown on those accounts' iPhones (c: { id, title, start, end })
 // Pages and calls served by a bound Worker reach it through the forward in worker/index.js.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { signedIn, d1Store } from "./account.js";
 import { planOf } from "./pro.js";
-import { tellAccounts } from "./apns.js";
+import { tellAccounts, startCountdown } from "./apns.js";
 
 const ID = /^[A-Za-z0-9_-]{4,80}$/;
 
@@ -38,8 +39,17 @@ export async function tell(env, userIds, alert, data = {}, deps = {}) {
   return (deps.tell || tellAccounts)(env, users, clean, extra, deps);
 }
 
+export async function countdown(env, userIds, c, alert, deps = {}) {
+  const users = (Array.isArray(userIds) ? userIds : []).filter(u => ID.test(String(u))).slice(0, 100);
+  if (!users.length || !c || !/^[a-z2-9]{4,40}$/.test(String(c.id)) || !(Number(c.start) > 0) || !(Number(c.end) > Number(c.start))) return 0;
+  // "g:<id>": a group reminder. The phone matches it to the reminder it holds for that group reminder.
+  return (deps.start || startCountdown)(env, users, { rkey: "g:" + c.id, title: String(c.title || ""), start: Number(c.start), end: Number(c.end) },
+    alert && typeof alert.title === "string" ? { title: alert.title.slice(0, 120), body: String(alert.body || "").slice(0, 200) } : null, deps);
+}
+
 export class Internal extends WorkerEntrypoint {
   whoIs(cookie) { return whoIs(this.env, cookie); }
   plan(userId) { return plan(this.env, userId); }
   tell(userIds, alert, data) { return tell(this.env, userIds, alert, data); }
+  countdown(userIds, c, alert) { return countdown(this.env, userIds, c, alert); }
 }
